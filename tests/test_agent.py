@@ -1,6 +1,14 @@
-"""Tests for MemoryAgent: it records experience and recall changes its behavior."""
+"""Tests for MemoryAgent: it records experience and recall changes its behavior.
+
+Uses the standard-library ``unittest`` so the suite runs with zero third-party
+dependencies:
+
+    python -m unittest discover -s tests
+"""
 
 import sys
+import tempfile
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -27,46 +35,58 @@ def make_clock():
     return clock
 
 
-def test_handle_records_experience():
-    m = ExperienceMemory()
-    agent = MemoryAgent(FakeQwenClient(), m, executor=demo_executor, clock=make_clock())
-    ans = agent.handle("checkout 500s", tags=("ops",))
-    assert len(m) == 1
-    assert ans.used_memory == []  # nothing to recall on the first task
+class AgentTests(unittest.TestCase):
+    def test_handle_records_experience(self):
+        m = ExperienceMemory()
+        agent = MemoryAgent(FakeQwenClient(), m, executor=demo_executor, clock=make_clock())
+        ans = agent.handle("checkout 500s", tags=("ops",))
+        self.assertEqual(len(m), 1)
+        self.assertEqual(ans.used_memory, [])  # nothing to recall on the first task
+
+    def test_learns_from_failure_then_succeeds(self):
+        m = ExperienceMemory()
+        agent = MemoryAgent(FakeQwenClient(), m, executor=demo_executor, clock=make_clock())
+        first = agent.handle("checkout 500s", tags=("ops",))
+        self.assertIs(first.outcome, Outcome.FAILURE)  # naive "restart and hope"
+        second = agent.handle("checkout 500s", tags=("ops",))
+        # recalled the failure -> different approach -> success
+        self.assertIs(second.outcome, Outcome.SUCCESS)
+        self.assertTrue(second.used_memory, "second attempt should have recalled the first")
+
+    def test_reuses_success_across_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = str(Path(d) / "mem.jsonl")
+            m = ExperienceMemory(path=p)
+            agent = MemoryAgent(FakeQwenClient(), m, executor=demo_executor, clock=make_clock())
+            agent.handle("checkout 500s", tags=("ops",))   # fail
+            agent.handle("checkout 500s", tags=("ops",))   # learn -> success recorded
+
+            # Restart: reload memory from disk into fresh objects.
+            m2 = ExperienceMemory(path=p)
+            agent2 = MemoryAgent(FakeQwenClient(), m2, executor=demo_executor, clock=make_clock())
+            ans = agent2.handle("checkout returning 500s again", tags=("ops",))
+            self.assertTrue(ans.approach.startswith("Reuse known-good"))
+            self.assertIs(ans.outcome, Outcome.SUCCESS)
+            self.assertTrue(ans.used_memory)
+
+    def test_unrelated_task_does_not_reuse(self):
+        m = ExperienceMemory()
+        agent = MemoryAgent(FakeQwenClient(), m, executor=demo_executor, clock=make_clock())
+        agent.handle("checkout 500s", tags=("ops",))
+        agent.handle("checkout 500s", tags=("ops",))  # records a success
+        ans = agent.handle("translate this document to French", tags=("nlp",))
+        # No relevant memory -> should not reuse the checkout fix
+        self.assertFalse(ans.approach.startswith("Reuse known-good"))
+
+    def test_answer_round_trips_to_dict(self):
+        m = ExperienceMemory()
+        agent = MemoryAgent(FakeQwenClient(), m, executor=demo_executor, clock=make_clock())
+        ans = agent.handle("checkout 500s", tags=("ops",))
+        d = ans.to_dict()
+        # Outcome is serialized to its string value, not the enum object.
+        self.assertEqual(d["outcome"], ans.outcome.value)
+        self.assertEqual(d["task"], "checkout 500s")
 
 
-def test_learns_from_failure_then_succeeds():
-    m = ExperienceMemory()
-    agent = MemoryAgent(FakeQwenClient(), m, executor=demo_executor, clock=make_clock())
-    first = agent.handle("checkout 500s", tags=("ops",))
-    assert first.outcome is Outcome.FAILURE  # naive "restart and hope"
-    second = agent.handle("checkout 500s", tags=("ops",))
-    # recalled the failure -> different approach -> success
-    assert second.outcome is Outcome.SUCCESS
-    assert second.used_memory, "second attempt should have recalled the first"
-
-
-def test_reuses_success_across_restart(tmp_path):
-    p = str(tmp_path / "mem.jsonl")
-    m = ExperienceMemory(path=p)
-    agent = MemoryAgent(FakeQwenClient(), m, executor=demo_executor, clock=make_clock())
-    agent.handle("checkout 500s", tags=("ops",))   # fail
-    agent.handle("checkout 500s", tags=("ops",))   # learn -> success recorded
-
-    # Restart: reload memory from disk into fresh objects.
-    m2 = ExperienceMemory(path=p)
-    agent2 = MemoryAgent(FakeQwenClient(), m2, executor=demo_executor, clock=make_clock())
-    ans = agent2.handle("checkout returning 500s again", tags=("ops",))
-    assert ans.approach.startswith("Reuse known-good")
-    assert ans.outcome is Outcome.SUCCESS
-    assert ans.used_memory
-
-
-def test_unrelated_task_does_not_reuse():
-    m = ExperienceMemory()
-    agent = MemoryAgent(FakeQwenClient(), m, executor=demo_executor, clock=make_clock())
-    agent.handle("checkout 500s", tags=("ops",))
-    agent.handle("checkout 500s", tags=("ops",))  # records a success
-    ans = agent.handle("translate this document to French", tags=("nlp",))
-    # No relevant memory -> should not reuse the checkout fix
-    assert not ans.approach.startswith("Reuse known-good")
+if __name__ == "__main__":
+    unittest.main()
