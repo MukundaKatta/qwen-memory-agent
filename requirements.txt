@@ -2,4 +2,4 @@
 # offline demo and tests run with nothing installed.
 #
 # Only the LIVE Qwen Cloud client needs the OpenAI SDK (DashScope-compatible).
-openai>=1.30
+openai>=2.45.0
